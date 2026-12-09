@@ -91,7 +91,9 @@ function WordleBoardWidget:paintTo(bb, x, y)
     local cols  = board.word_len
     local rows  = board.max_tries
     local cell  = self.cell
-    local thin  = 1
+    -- Display setting: thick grid lines (game_display.lua, loaded by the screen).
+    local lw    = require("game_display").lineWidth
+    local thin  = lw(1)
 
     bb:paintRect(x, y, self.w, self.h, C_BG)
 
@@ -141,7 +143,7 @@ function WordleBoardWidget:paintTo(bb, x, y)
     end
 
     -- Border
-    local bw = math.max(2, math.floor(cell * 0.06))
+    local bw = lw(math.max(2, math.floor(cell * 0.06)))
     drawLine(bb, x,              y,              self.w, bw, C_BORDER)
     drawLine(bb, x,              y + self.h - bw, self.w, bw, C_BORDER)
     drawLine(bb, x,              y,              bw, self.h, C_BORDER)
