@@ -10,6 +10,7 @@ end
 local Blitbuffer      = require("ffi/blitbuffer")
 local Device          = require("device")
 local FrameContainer  = require("ui/widget/container/framecontainer")
+local Geom            = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan  = require("ui/widget/horizontalspan")
 local Size            = require("ui/size")
@@ -19,6 +20,8 @@ local VerticalSpan    = require("ui/widget/verticalspan")
 local _               = require("i18n")
 local T               = require("ffi/util").template
 
+local DailySeed         = require("daily_seed")
+local PuzzleStats       = require("puzzle_stats")
 local ScreenBase        = require("screen_base")
 local MenuHelper        = require("menu_helper")
 local KeyboardWidget    = lrequire("common/keyboard_widget")
@@ -52,6 +55,8 @@ After each guess:
 
 Use the on-screen keyboard to enter letters. Press ↵ to submit a guess, ⌫ to delete.
 The keyboard shows the status of each letter used so far.
+
+Daily Challenge: the same word for everyone today (in the game's language).
 ]])
 
 local GAME_RULES_FR = [[
@@ -66,6 +71,8 @@ Après chaque proposition :
 
 Utilisez le clavier à l'écran pour entrer des lettres. Appuyez sur ↵ pour valider, sur ⌫ pour effacer.
 Le clavier affiche l'état de chaque lettre utilisée.
+
+Défi du jour : le même mot pour tout le monde aujourd'hui (dans la langue du jeu).
 ]]
 
 local PARTY_RULES_EN = _([[
@@ -162,12 +169,50 @@ function WordleScreen:serializeState()
     return self.board:serialize()
 end
 
+-- A Daily Challenge is also kept apart ("daily_state"), so that starting
+-- another game and coming back to today's challenge resumes it instead of
+-- dealing it again.
 function WordleScreen:_save()
     if self.party then
         self.plugin:saveState(self.match:serialize(), "party_state")
     else
-        self.plugin:saveState(self.board:serialize())
+        local data = self.board:serialize()
+        self.plugin:saveState(data)
+        if self.board.daily then self.plugin:saveSetting("daily_state", data) end
     end
+end
+
+-- Records (game-common's puzzle_stats.lua): words found, and the streak of
+-- days with one; a Daily Challenge found is reported to the Dashboard.
+-- Solo only (ScreenBase leaves a multiplayer match out). No hint here.
+function WordleScreen:solveRecord()
+    local b = self.board
+    if self.party or not b.won then return nil end
+    return { daily = b.daily and PuzzleStats.dayOfSeed(b.daily) or false }
+end
+
+-- Today's word in the game's language (WordleBoard:newDailyGame). Today's
+-- challenge already played -- on screen, or put aside by a game started
+-- since -- is resumed where it was, never dealt again. Solo only.
+function WordleScreen:onDailyGame()
+    if self.party then return end
+    local lang  = self.plugin:getLang({ "fr", "en" })
+    local today = DailySeed.today()
+    local board = self.board
+    if not (board.daily == today and board.lang == lang) then
+        self:newPuzzle()  -- records: another puzzle than the one on screen
+        -- The running score is today's, not the one saved with the challenge.
+        local wins, losses, streak = board.wins, board.losses, board.streak
+        local saved = self.plugin:getSetting("daily_state")
+        if not (type(saved) == "table" and tonumber(saved.daily) == today
+                and saved.lang == lang and board:load(saved)) then
+            board.lang = lang
+            board:newDailyGame()
+        end
+        board.wins, board.losses, board.streak = wins, losses, streak
+        self:_save()
+    end
+    self:_redraw()
 end
 
 -- ScreenBase's version saves serializeState() as the solo game; a party
@@ -270,6 +315,7 @@ function WordleScreen:setMode(mode)
         self.board = WordleBoard:new{ lang = self.plugin:getLang({ "fr", "en" }),
                                       plugin = self.plugin, data = self.plugin:loadState() }
         if self.board.loaded then self.board:newGame() end
+        self:newPuzzle()  -- records: a new solo game, not through onNewGame
     end
     self:_save()
     self:_redraw()
@@ -328,6 +374,16 @@ function WordleScreen:_partyMenu()
     }
 end
 
+-- Same dark-to-light order as the tiles, one step lighter: a key's label is
+-- always black, and black on the tiles' GRAY_4 is unreadable.
+function WordleScreen:_keyColor(k)
+    local ks = self.board.key_state[k]
+    if ks == WordleBoard.STATE_CORRECT then return Blitbuffer.COLOR_GRAY_7 end
+    if ks == WordleBoard.STATE_PRESENT then return Blitbuffer.COLOR_GRAY_B end
+    if ks == WordleBoard.STATE_ABSENT  then return Blitbuffer.COLOR_GRAY_E end
+    return nil
+end
+
 function WordleScreen:buildLayout()
     local is_landscape = self:isLandscape()
 
@@ -336,6 +392,7 @@ function WordleScreen:buildLayout()
         if self.party then return self:_partyMenu() end
         return {
             { text = _("New game"),     callback = function() self:onNewGame() end },
+            self:makeDailyButtonConfig(),
             { text = self:_langLabel(), callback = function() self:openLangMenu() end },
             { text = self:_modeLabel(), callback = function() self:openModeMenu() end },
             self:makeModeRulesButtonConfig(RULES),
@@ -350,15 +407,7 @@ function WordleScreen:buildLayout()
         backspace  = true,
         enter      = true,
         onKey      = function(k) self:onVirtualKey(k) end,
-        -- Same dark-to-light order as the tiles, one step lighter: a key's
-        -- label is always black, and black on the tiles' GRAY_4 is unreadable.
-        keyColor   = function(k)
-            local ks = self.board.key_state[k]
-            if ks == WordleBoard.STATE_CORRECT then return Blitbuffer.COLOR_GRAY_7 end
-            if ks == WordleBoard.STATE_PRESENT then return Blitbuffer.COLOR_GRAY_B end
-            if ks == WordleBoard.STATE_ABSENT  then return Blitbuffer.COLOR_GRAY_E end
-            return nil
-        end,
+        keyColor   = function(k) return self:_keyColor(k) end,
     }
     local controls = VerticalGroup:new{
         align = "center",
@@ -445,10 +494,13 @@ function WordleScreen:onVirtualKey(key)
             self:updateStatus(_("Not in word list!"))
             return
         end
-        -- Rebuild layout so keyboard reflects updated key_state colours.
+        self:_save()
+        -- Mid-game only the submitted row, its keys and the try count
+        -- change. The end of the game adds "New game" under the keyboard:
+        -- that needs a rebuild, as does a keyboard that cannot recolor a key.
+        if not self:isRoundOver() and self:_showGuess(#self.board.guesses) then return end
         self:buildLayout()
         UIManager:setDirty(self, function() return "ui", self.dimen end)
-        self.plugin:saveState(self.board:serialize())
     elseif key == "⌫" then
         self.board:deleteLetter()
         self.board_widget:refresh()
@@ -469,7 +521,7 @@ function WordleScreen:onNewGame()
         return
     end
     self.board:newGame()
-    self.plugin:saveState(self.board:serialize())
+    self:_save()
     self:buildLayout()
     UIManager:setDirty(self, function() return "ui", self.dimen end)
 end
@@ -495,36 +547,95 @@ function WordleScreen:openLangMenu()
     }
 end
 
-function WordleScreen:updateStatus(msg)
-    local status
-    if msg then
-        status = msg
-    else
-        -- The running score only shows between games: mid-game the line
-        -- has to fit the narrow landscape side panel.
-        local score = self:joinStatus(
-            T(_("Wins: %1"),   self.board.wins),
-            T(_("Losses: %1"), self.board.losses))
-        local round = self.party
-            and T(_("Round %1/%2"), self.match:round(), self.match.rounds)
-        if self.party and self.board.won then
-            status = self:joinStatus(T(_("The word was %1."), self.board.secret), round)
-        elseif self.party and self.board.lost then
-            status = self:joinStatus(T(_("The word was %1."), self.board.secret), _("Nobody scores"))
-        elseif self.party then
-            status = self:joinStatus(round,
-                T(_("Try %1/%2"), self.board.row, self.board.max_tries))
-        elseif self.board.won then
-            status = self:joinStatus(
-                T(_("Solved in %1!"), #self.board.guesses),
-                T(_("Streak: %1"), self.board.streak))
-        elseif self.board.lost then
-            status = self:joinStatus(T(_("The word was %1."), self.board.secret), score)
-        else
-            status = T(_("Try %1/%2"), self.board.row, self.board.max_tries)
-        end
+-- After a guess mid-game: recolors the guess's keys in place
+-- (KeyboardWidget:setKeyColor, game-common 1.23.0), repaints the board and
+-- refreshes the guessed row only, and repaints the status line in place.
+-- Rebuilding the layout for this built 26+ keyboard Buttons on every Enter.
+-- Returns false, having changed nothing, when it cannot (an older
+-- game-common, a board not painted yet): the caller then rebuilds.
+function WordleScreen:_showGuess(row)
+    local kb = self.keyboard_widget
+    local bw = self.board_widget
+    local r  = bw and bw.paint_rect
+    local guess = self.board.guesses[row]
+    if not (kb and kb.setKeyColor and r and guess and UIManager.widgetRepaint) then
+        return false
     end
-    ScreenBase.updateStatus(self, status)
+    for _i, letter in ipairs(guess.letters) do
+        kb:setKeyColor(letter, self:_keyColor(letter))
+    end
+    UIManager:widgetRepaint(bw, r.x, r.y)
+    local cell = bw.cell or 0
+    local row_rect = Geom:new{ x = r.x, y = r.y + (row - 1) * cell, w = r.w, h = cell }
+    if cell <= 0 then row_rect = Geom:new{ x = r.x, y = r.y, w = r.w, h = r.h } end
+    UIManager:setDirty(nil, function() return "ui", row_rect end)
+    self:_repaintStatus(self:_statusText())
+    return true
+end
+
+-- VerticalGroup caches each child's offset: once the status text changed
+-- width, a later full repaint must measure again (as ScreenBase.updateStatus
+-- does).
+local function resetLayoutTree(widget, depth)
+    if type(widget) ~= "table" or depth > 6 then return end
+    if widget.resetLayout then widget:resetLayout() end
+    for i = 1, #widget do resetLayoutTree(widget[i], depth + 1) end
+end
+
+-- Repaints the status line alone, centred where the old one was, and
+-- refreshes the old and new rectangles. A line whose height changes (it
+-- wraps in landscape) moves what is below it: that goes through the full
+-- repaint of ScreenBase.updateStatus.
+function WordleScreen:_repaintStatus(text)
+    local st = self.status_text
+    local d  = st and st.dimen
+    if not (d and d.x and d.w and d.w > 0) then return self:updateStatus(text) end
+    local old = Geom:new{ x = d.x, y = d.y, w = d.w, h = d.h }
+    st:setText(text)
+    local size = st:getSize()
+    if size.h ~= old.h then return ScreenBase.updateStatus(self, text) end
+    if self.layout then resetLayoutTree(self.layout, 0) end
+    local x = old.x + math.floor((old.w - size.w) / 2)
+    local bb = DeviceScreen.bb
+    if bb and bb.paintRect then
+        bb:paintRect(old.x, old.y, old.w, old.h, Blitbuffer.COLOR_WHITE)
+    end
+    UIManager:widgetRepaint(st, x, old.y)
+    local rect = old:combine(Geom:new{ x = x, y = old.y, w = size.w, h = size.h })
+    UIManager:setDirty(nil, function() return "ui", rect end)
+end
+
+function WordleScreen:updateStatus(msg)
+    ScreenBase.updateStatus(self, msg or self:_statusText())
+end
+
+function WordleScreen:_statusText()
+    local status
+    -- The running score only shows between games: mid-game the line
+    -- has to fit the narrow landscape side panel.
+    local score = self:joinStatus(
+        T(_("Wins: %1"),   self.board.wins),
+        T(_("Losses: %1"), self.board.losses))
+    local round = self.party
+        and T(_("Round %1/%2"), self.match:round(), self.match.rounds)
+    if self.party and self.board.won then
+        status = self:joinStatus(T(_("The word was %1."), self.board.secret), round)
+    elseif self.party and self.board.lost then
+        status = self:joinStatus(T(_("The word was %1."), self.board.secret), _("Nobody scores"))
+    elseif self.party then
+        status = self:joinStatus(round,
+            T(_("Try %1/%2"), self.board.row, self.board.max_tries))
+    elseif self.board.won then
+        status = self:joinStatus(
+            T(_("Solved in %1!"), #self.board.guesses),
+            T(_("Streak: %1"), self.board.streak))
+    elseif self.board.lost then
+        status = self:joinStatus(T(_("The word was %1."), self.board.secret), score)
+    else
+        status = T(_("Try %1/%2"), self.board.row, self.board.max_tries)
+        if self.board.daily then status = self:joinStatus(_("Daily Challenge"), status) end
+    end
+    return status
 end
 
 function WordleScreen:_langLabel()

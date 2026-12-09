@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.8.0] - 2026-12-09
+
+### Added
+- Daily Challenge (menu → Daily Challenge, and in the Dashboard's daily
+  rotation): the same word for everyone today, in the game's language
+  (English and French have their own). Finding it ticks the Dashboard's
+  tile and counts for its streak. Today's challenge resumes where it was,
+  even after another game was started in between.
+- Records (menu → Records): words found in solo, the streak of days with at
+  least one, and the best streak.
+
+### Changed
+- Picks up game-common 1.24.0: the shared Display setting (larger text,
+  thicker grid lines, landscape controls on the left), Records and Daily
+  Challenge solves, board zoom where cells are small.
+- Submitting a guess no longer rebuilds the whole screen (the 26+ keyboard
+  keys among them): the guess's keys are recolored in place, and only the
+  guessed row and the "Try n/6" line are redrawn. The end of a game, which
+  adds "New game", still redraws the screen, as does a multiplayer turn.
+
 ## [1.7.3] - 2026-12-09
 
 ### Changed

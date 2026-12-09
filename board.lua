@@ -27,6 +27,7 @@ local Blocklist = assert(loadfile(_dir .. "blocklist.lua"))()
 -- One key per language and word length; FR has more words than SEEN_MAX, so
 -- the oldest are forgotten first -- a repeat still takes 3,000 games.
 local SeenHistory = require("seen_history")
+local DailySeed   = require("daily_seed")
 local SEEN_MAX = 3000
 
 local _lists = {}
@@ -165,6 +166,27 @@ end
 
 function WordleBoard:newGame()
     self:_newWord()
+    self:_resetRound()
+end
+
+-- The Daily Challenge: today's word of the board's language -- the same for
+-- everyone today (DailySeed.run seeds the draw), from the answer list a new
+-- game draws from. Not drawn through the seen-history: the day alone picks
+-- it. Solo only: no given first letter.
+function WordleBoard:newDailyGame()
+    local list = getWordList(self.lang, WORD_LEN)
+    if #list == 0 then list = getWordList("en", WORD_LEN) end
+    DailySeed.run("wordle_" .. self.lang, function()
+        self.secret = list[math.random(#list)]
+    end)
+    self.word_len = WORD_LEN
+    self.first_letter = false
+    self:_resetRound()
+    self.daily = DailySeed.today()
+end
+
+function WordleBoard:_resetRound()
+    self.daily    = nil
     self.guesses  = {}
     self.current  = self:_freshRow()
     self.row      = 1
@@ -280,6 +302,7 @@ function WordleBoard:serialize()
         wins      = self.wins,
         losses    = self.losses,
         streak    = self.streak,
+        daily     = self.daily,
     }
 end
 
@@ -298,6 +321,7 @@ function WordleBoard:load(data)
     self.wins      = data.wins      or 0
     self.losses    = data.losses    or 0
     self.streak    = data.streak    or 0
+    self.daily     = tonumber(data.daily)
     return true
 end
 
